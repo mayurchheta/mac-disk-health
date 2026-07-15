@@ -273,11 +273,13 @@ const cards=[
   {l:"Memory Pressure",v:D.ram.pressure_free+"% free",c:D.ram.pressure_free<30?"red":D.ram.pressure_free<60?"yellow":"green"},
   {l:"Compressor",v:fmb(D.ram.compressed),c:D.ram.compressed>2000?"red":D.ram.compressed>1000?"yellow":"green"},
   {l:"Documents",v:fmb(D.folders.Documents),c:"blue"},
+  {l:"Trash",v:D.trash?fmb(D.trash.mb):"0 MB",c:D.trash&&D.trash.mb>2000?"red":D.trash&&D.trash.mb>500?"yellow":"green"},
+  {l:"Xcode",v:D.xcode?fmb(D.xcode.total):"N/A",c:D.xcode&&D.xcode.total>5000?"red":D.xcode&&D.xcode.total>1000?"yellow":"green"},
 ];
 overviewHTML+='<div class="overview-grid">'+cards.map(c=>`
   <div class="stat-card"><div class="stat-label">${c.l}</div><div class="stat-value ${c.c}">${c.v}</div></div>`).join('')+'</div>';
 
-overviewHTML+=`<div class="action-hint">&#128161; Run <code>disk-health</code> anytime to regenerate this report.</div>`;
+overviewHTML+=`<div class="action-hint">&#128161; Run <code>disk-health</code> to regenerate this report. Use <code>disk-health --cleanup</code> for live cleanup mode.</div>`;
 document.getElementById("tab-overview").innerHTML=overviewHTML;
 setTimeout(()=>{document.getElementById("gaugeBar").style.width=D.disk.pct+"%"},200);
 
@@ -515,6 +517,151 @@ function renderExplorer(){
     </div>`).join(''):'<div style="padding:40px;text-align:center;color:var(--text-dim)">Empty folder</div>';
 }
 if(currentExpDir)renderExplorer();
+
+// ===== SYSTEM =====
+let sysHTML = '';
+
+function collapsibleSection(id, title, badge, contentFn) {
+  const items = contentFn();
+  if (!items) return '';
+  return `<div class="data-section" style="margin-bottom:16px">
+    <div class="collapsible-header" onclick="toggleCollapse('${id}')">
+      <span class="section-title">${title}</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span class="section-badge">${badge}</span>
+        <span id="${id}-arrow" style="color:var(--text-dim)">&#9660;</span>
+      </div>
+    </div>
+    <div class="collapsible-body open" id="${id}">${items}</div>
+  </div>`;
+}
+
+function toggleCollapse(id) {
+  const body = document.getElementById(id);
+  const arrow = document.getElementById(id + '-arrow');
+  if (body.classList.contains('open')) {
+    body.classList.remove('open');
+    arrow.innerHTML = '&#9654;';
+  } else {
+    body.classList.add('open');
+    arrow.innerHTML = '&#9660;';
+  }
+}
+
+function renderItemRows(items, showDelete) {
+  if (!items || !items.length) return '<div style="padding:20px 24px;color:var(--text-dim)">Nothing found</div>';
+  const mx = Math.max(...items.map(i => i.mb || 0), 1);
+  return items.map(i => `
+    <div class="data-row" id="row-${btoa(i.path||i.name).replace(/[^a-zA-Z0-9]/g,'')}">
+      <span class="name">${i.name}${i.orphaned ? ' <span style="color:var(--warn);font-size:11px">(orphaned)</span>' : ''}</span>
+      <span class="size ${sc(i.mb)}">${fmb(i.mb)}</span>
+      <div class="size-bar-container"><div class="size-bar" style="width:${Math.max(1,(i.mb||0)/mx*100)}%;background:${scolor(i.mb)}"></div></div>
+      ${showDelete && D.cleanupMode ? '<button class="delete-btn" onclick="deleteItem(this,\''+encodeURIComponent(i.path||'')+'\','+i.mb+')">delete</button>' : ''}
+      ${!D.cleanupMode && i.path ? '<button class="copy-btn" onclick="copyCmd(this,\''+i.path+'\')">copy rm</button>' : ''}
+    </div>`).join('');
+}
+
+// Xcode
+if (D.xcode && D.xcode.total > 0) {
+  sysHTML += collapsibleSection('sys-xcode', '&#128296; Xcode', fmb(D.xcode.total), () => renderItemRows(D.xcode.items, true));
+}
+
+// Docker
+if (D.docker && D.docker.installed && D.docker.total > 0) {
+  sysHTML += collapsibleSection('sys-docker', '&#128051; Docker', fmb(D.docker.total), () => {
+    return D.docker.items.map(i => `
+      <div class="data-row">
+        <span class="name">${i.name}</span>
+        <span class="size blue">${i.size_str || fmb(i.mb || 0)}</span>
+      </div>`).join('');
+  });
+} else if (D.docker && !D.docker.installed) {
+  // Don't show section
+}
+
+// Homebrew
+if (D.homebrew && D.homebrew.installed && D.homebrew.total > 0) {
+  sysHTML += collapsibleSection('sys-homebrew', '&#127866; Homebrew', fmb(D.homebrew.total), () => renderItemRows(D.homebrew.items, true));
+}
+
+// iOS Backups
+if (D.iosBackups && D.iosBackups.total > 0) {
+  sysHTML += collapsibleSection('sys-ios', '&#128241; iOS Backups', fmb(D.iosBackups.total), () => renderItemRows(D.iosBackups.items, true));
+}
+
+// Trash
+if (D.trash && D.trash.mb > 0) {
+  const trashInfo = `<div class="data-row">
+    <span class="name">&#128465; Trash (${D.trash.count} items${D.trash.oldest ? ', oldest: ' + D.trash.oldest : ''})</span>
+    <span class="size ${sc(D.trash.mb)}">${fmb(D.trash.mb)}</span>
+    ${D.cleanupMode ? '<button class="delete-btn" onclick="deleteItem(this,\''+encodeURIComponent(D.trash.path)+'\','+D.trash.mb+')">empty trash</button>' : '<button class="copy-btn" onclick="copyCmd(this,\''+D.trash.path+'\')">copy rm</button>'}
+  </div>`;
+  sysHTML += collapsibleSection('sys-trash', '&#128465; Trash', fmb(D.trash.mb), () => trashInfo);
+}
+
+// Logs
+if (D.logs && D.logs.total > 0) {
+  sysHTML += collapsibleSection('sys-logs', '&#128220; Logs', fmb(D.logs.total), () => renderItemRows(D.logs.items, true));
+}
+
+// Mail
+if (D.mail && D.mail.total > 0) {
+  sysHTML += collapsibleSection('sys-mail', '&#9993; Mail', fmb(D.mail.total), () => renderItemRows(D.mail.items, true));
+}
+
+// Orphaned Apps
+if (D.orphanedApps && D.orphanedApps.length > 0) {
+  const total = D.orphanedApps.reduce((a,o) => a + o.mb, 0);
+  sysHTML += collapsibleSection('sys-orphans', '&#128230; Orphaned App Data', fmb(total), () => renderItemRows(D.orphanedApps, true));
+}
+
+// DS_Store
+if (D.dsStore && D.dsStore.count > 0) {
+  sysHTML += `<div class="data-section" style="margin-bottom:16px">
+    <div class="data-row">
+      <span class="name">.DS_Store files scattered across home directory</span>
+      <span class="size sm">${D.dsStore.count} files (~${Math.round(D.dsStore.total_kb/1024)} MB)</span>
+    </div>
+  </div>`;
+}
+
+if (!sysHTML) sysHTML = '<div style="padding:40px;text-align:center;color:var(--text-dim)">No system items found</div>';
+document.getElementById("tab-system").innerHTML = sysHTML;
+
+// ===== BROWSER =====
+let browserHTML = '';
+if (D.browserProfiles && D.browserProfiles.length > 0) {
+  const browserIcons = {"Chrome": "&#127760;", "Brave": "&#129409;", "Firefox": "&#128293;"};
+  const grouped = {};
+  D.browserProfiles.forEach(p => {
+    if (!grouped[p.browser]) grouped[p.browser] = [];
+    grouped[p.browser].push(p);
+  });
+
+  Object.entries(grouped).forEach(([browser, profiles]) => {
+    const total = profiles.reduce((a, p) => a + p.mb, 0);
+    const cacheTotal = profiles.reduce((a, p) => a + (p.cache_mb || 0), 0);
+    browserHTML += `<div class="data-section" style="margin-bottom:16px">
+      <div class="section-header">
+        <span class="section-title">${browserIcons[browser] || ''} ${browser}</span>
+        <div style="display:flex;gap:8px">
+          <span class="section-badge">${profiles.length} profile${profiles.length > 1 ? 's' : ''}</span>
+          <span class="section-badge">${fmb(total)} total</span>
+          <span class="section-badge" style="background:var(--warn-dim);color:var(--warn)">${fmb(cacheTotal)} cache</span>
+        </div>
+      </div>
+      ${profiles.map(p => `
+        <div class="data-row">
+          <span class="name">${p.profile}</span>
+          <span class="size ${sc(p.mb)}">${fmb(p.mb)}</span>
+          <span style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--warn);margin-left:8px">cache: ${fmb(p.cache_mb || 0)}</span>
+        </div>`).join('')}
+    </div>`;
+  });
+} else {
+  browserHTML = '<div style="padding:40px;text-align:center;color:var(--text-dim)">No browser profiles found</div>';
+}
+document.getElementById("tab-browser").innerHTML = browserHTML;
 
 // Sort function
 function sortList(containerId, data, mode, btn){
