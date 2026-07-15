@@ -163,6 +163,73 @@
 const D = /*{{DATA}}*/null;
 const CLEANUP = /*{{CLEANUP}}*/null;
 const HOME=/*{{HOME}}*/"";
+let totalFreed = 0;
+
+// Cleanup banner
+if (CLEANUP && CLEANUP.enabled) {
+  document.getElementById('cleanup-banner').style.display = 'block';
+  document.getElementById('cleanup-banner').innerHTML = `
+    <div class="cleanup-banner">
+      <span>&#9889; <strong>Cleanup Mode Active</strong> — server running on localhost:${CLEANUP.port}</span>
+      <span class="freed" id="totalFreed">0 MB freed</span>
+    </div>`;
+}
+
+async function deleteItem(btn, encodedPath, mb) {
+  if (!CLEANUP || !CLEANUP.enabled) return;
+  const path = decodeURIComponent(encodedPath);
+
+  // Confirmation
+  const orig = btn.textContent;
+  btn.textContent = 'confirm?';
+  btn.style.background = 'var(--danger)';
+  btn.style.color = 'var(--bg)';
+
+  btn.onclick = async function() {
+    btn.textContent = 'deleting...';
+    btn.classList.add('deleting');
+
+    try {
+      const resp = await fetch('http://127.0.0.1:' + CLEANUP.port + '/delete', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({token: CLEANUP.token, path: path}),
+      });
+      const result = await resp.json();
+
+      if (result.success) {
+        btn.textContent = 'freed ' + fmb(result.freed_mb);
+        btn.classList.remove('deleting');
+        btn.classList.add('deleted');
+        btn.onclick = null;
+        // Strikethrough the row
+        btn.closest('.data-row').classList.add('deleted');
+        // Update total freed
+        totalFreed += result.freed_mb;
+        const el = document.getElementById('totalFreed');
+        if (el) el.textContent = fmb(totalFreed) + ' freed';
+      } else {
+        btn.textContent = result.error || 'error';
+        btn.classList.remove('deleting');
+        setTimeout(() => { btn.textContent = orig; btn.style.background = ''; btn.style.color = ''; btn.onclick = () => deleteItem(btn, encodedPath, mb); }, 2000);
+      }
+    } catch(e) {
+      btn.textContent = 'failed';
+      btn.classList.remove('deleting');
+      setTimeout(() => { btn.textContent = orig; btn.style.background = ''; btn.style.color = ''; btn.onclick = () => deleteItem(btn, encodedPath, mb); }, 2000);
+    }
+  };
+
+  // Cancel on second click timeout — revert after 3 seconds if not confirmed
+  setTimeout(() => {
+    if (btn.textContent === 'confirm?') {
+      btn.textContent = orig;
+      btn.style.background = '';
+      btn.style.color = '';
+      btn.onclick = () => deleteItem(btn, encodedPath, mb);
+    }
+  }, 3000);
+}
 
 try {
 // Helpers
@@ -351,7 +418,9 @@ function renderCaches(items){
       <span class="name">${c.name}</span>
       <span class="size ${sc(c.mb)}">${fmb(c.mb)}</span>
       <div class="size-bar-container"><div class="size-bar" style="width:${c.mb/mx*100}%;background:${scolor(c.mb)}"></div></div>
-      <button class="copy-btn" onclick="copyCmd(this,'${HOME}/Library/Caches/${c.name}')">copy rm</button>
+      ${D.cleanupMode
+        ? '<button class="delete-btn" onclick="deleteItem(this,\''+encodeURIComponent(c.path||HOME+'/Library/Caches/'+c.name)+'\','+c.mb+')">delete</button>'
+        : '<button class="copy-btn" onclick="copyCmd(this,\''+HOME+'/Library/Caches/'+c.name+'\')">copy rm</button>'}
     </div>`).join('');
 }
 renderCaches(D.caches);
@@ -662,6 +731,64 @@ if (D.browserProfiles && D.browserProfiles.length > 0) {
   browserHTML = '<div style="padding:40px;text-align:center;color:var(--text-dim)">No browser profiles found</div>';
 }
 document.getElementById("tab-browser").innerHTML = browserHTML;
+
+// ===== CLEANUP TAB =====
+if (D.cleanupMode && CLEANUP && CLEANUP.enabled) {
+  // Gather all cleanable items from all scanners
+  const cleanables = [];
+
+  // Caches
+  (D.caches || []).forEach(c => cleanables.push({name: 'Cache: ' + c.name, mb: c.mb, path: c.path || (HOME + '/Library/Caches/' + c.name), safe: true, category: 'Caches'}));
+
+  // Xcode
+  if (D.xcode) (D.xcode.items || []).forEach(i => cleanables.push({...i, name: 'Xcode: ' + i.name, category: 'Xcode'}));
+
+  // Homebrew
+  if (D.homebrew) (D.homebrew.items || []).forEach(i => cleanables.push({...i, name: 'Homebrew: ' + i.name, category: 'Homebrew'}));
+
+  // Trash
+  if (D.trash && D.trash.mb > 0) cleanables.push({name: 'Trash (' + D.trash.count + ' items)', mb: D.trash.mb, path: D.trash.path, safe: true, category: 'Trash'});
+
+  // Logs
+  if (D.logs) (D.logs.items || []).forEach(i => cleanables.push({...i, name: 'Log: ' + i.name, category: 'Logs'}));
+
+  // iOS Backups
+  if (D.iosBackups) (D.iosBackups.items || []).forEach(i => cleanables.push({...i, name: 'Backup: ' + i.name, category: 'iOS Backups'}));
+
+  // Orphaned Apps
+  (D.orphanedApps || []).forEach(i => cleanables.push({...i, name: 'Orphaned: ' + i.name, category: 'Orphaned Apps'}));
+
+  // Mail (safe only)
+  if (D.mail) (D.mail.items || []).filter(i => i.safe).forEach(i => cleanables.push({...i, name: 'Mail: ' + i.name, category: 'Mail'}));
+
+  cleanables.sort((a, b) => b.mb - a.mb);
+  const cleanTotal = cleanables.reduce((a, c) => a + c.mb, 0);
+
+  let cleanHTML = `
+    <div class="health-banner" style="border-color:var(--accent)">
+      <div class="health-info">
+        <h2 style="color:var(--accent)">&#9889; ${fmb(cleanTotal)} available to clean</h2>
+        <p>${cleanables.length} items across ${new Set(cleanables.map(c => c.category)).size} categories</p>
+      </div>
+    </div>
+    <div class="data-section">
+      <div class="section-header">
+        <span class="section-title">All Cleanable Items</span>
+        <span class="section-badge">${cleanables.length} items</span>
+      </div>`;
+
+  const mx = cleanables.length ? Math.max(...cleanables.map(c => c.mb)) : 1;
+  cleanHTML += cleanables.map(c => `
+    <div class="data-row" id="cleanup-row-${btoa(c.path||c.name).replace(/[^a-zA-Z0-9]/g,'')}">
+      <span class="name">${c.safe ? '&#9989;' : '&#9888;'} ${c.name}</span>
+      <span class="size ${sc(c.mb)}">${fmb(c.mb)}</span>
+      <div class="size-bar-container"><div class="size-bar" style="width:${Math.max(1,c.mb/mx*100)}%;background:${scolor(c.mb)}"></div></div>
+      <button class="delete-btn" onclick="deleteItem(this,'${encodeURIComponent(c.path||'')}',${c.mb})">delete</button>
+    </div>`).join('');
+
+  cleanHTML += '</div>';
+  document.getElementById("tab-cleanup").innerHTML = cleanHTML;
+}
 
 // Sort function
 function sortList(containerId, data, mode, btn){
